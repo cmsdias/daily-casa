@@ -22,7 +22,7 @@ function createTurnstile({ getOptions, fetchImpl = (...a) => fetch(...a), verify
   const siteKeyFor = (req, net) => (required(req, net) ? config().siteKey : '');
 
   /** Verifica o token junto da Cloudflare. Falha fechada: sem resposta válida, não deixa passar. */
-  async function verify(token, { ip, action } = {}) {
+  async function verify(token, { ip, action, hostname } = {}) {
     const { secret } = config();
     token = String(token || '');
     if (!secret) return { ok: false, codes: ['not-configured'] };
@@ -35,6 +35,9 @@ function createTurnstile({ getOptions, fetchImpl = (...a) => fetch(...a), verify
       const j = await r.json().catch(() => ({}));
       if (!j.success) return { ok: false, codes: j['error-codes'] || ['invalid'] };
       if (action && j.action && j.action !== action) return { ok: false, codes: ['action-mismatch'] };
+      // 3.24.3: o desafio tem de ter sido resolvido neste domínio (e não noutra página com a mesma chave do site).
+      const want = String(hostname || '').toLowerCase().replace(/:\d+$/, ''), got = String(j.hostname || '').toLowerCase();
+      if (want && got && got !== want) return { ok: false, codes: ['hostname-mismatch'] };
       return { ok: true, hostname: j.hostname || '' };
     } catch (e) {
       return { ok: false, codes: [e.name === 'AbortError' ? 'timeout' : 'network-error'] };

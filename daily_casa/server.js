@@ -96,8 +96,10 @@ function addonOptions(){try{return JSON.parse(fs.readFileSync(path.join(DATA_DIR
 const NET=createNet({trusted:(process.env.TRUSTED_PROXIES||'172.30.33.0/24').split(',')});
 const TS=require('./lib/turnstile').createTurnstile({getOptions:()=>({turnstile_site_key:process.env.TURNSTILE_SITE_KEY||addonOptions().turnstile_site_key,turnstile_secret:process.env.TURNSTILE_SECRET||addonOptions().turnstile_secret})});
 // Turnstile: confirma o token antes de tratar o pedido; devolve true se o pedido já foi respondido com erro.
+// Domínio público do pedido (o que a Cloudflare usa para encaminhar); vazio para nomes internos e IPs.
+const publicHost=req=>{const h=String(req.headers.host||'').toLowerCase().replace(/:\d+$/,'');return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(h)?h:'';};
 async function turnstileBlocked(req,res,b,action){const n=NET.info(req);if(!TS.required(req,n))return false;
- const v=await TS.verify(b.turnstileToken,{ip:n.client,action});if(v.ok)return false;
+ const v=await TS.verify(b.turnstileToken,{ip:n.client,action,hostname:publicHost(req)});if(v.ok)return false;
  console.warn('Turnstile recusado ('+action+'): '+v.codes.join(', ')+(v.codes.includes('invalid-input-secret')?' — a chave secreta nas opções do add-on não corresponde ao widget.':v.codes.includes('timeout-or-duplicate')?' — token expirado ou já usado.':''));
  fail(res,400,v.codes.includes('timeout')||v.codes.includes('network-error')?'Não foi possível confirmar a verificação de segurança. Tenta outra vez dentro de momentos.':'Confirma a verificação de segurança e tenta outra vez.');return true;}
 const MAILER=MAIL.createMailer({getOptions:()=>({...addonOptions(),...(process.env.SMTP_USER?{email_remetente:process.env.SMTP_USER,email_palavra_passe:process.env.SMTP_PASS}:{})}),host:process.env.SMTP_HOST||'smtp.gmail.com',port:+(process.env.SMTP_PORT||465),secure:process.env.SMTP_SECURE!=='0'});
@@ -215,7 +217,12 @@ const resetCodes=new Map();
 const REMEMBER_MS=60*86400_000,SHORT_MS=12*3600_000;
 function tokenRemember(req){try{const t=((req.headers.cookie||'').match(/(?:^|;\s*)casa_session=([^;]+)/)||[])[1];return JSON.parse(Buffer.from(t.split('.')[0],'base64url').toString()).r!==0;}catch{return true;}}
 function session(user,remember=true){recentLogin.set(user.id,Date.now());const payload=Buffer.from(JSON.stringify({id:user.id,v:user.authVersion||1,r:remember?1:0,exp:Date.now()+(remember?REMEMBER_MS:SHORT_MS)})).toString('base64url');const mac=crypto.createHmac('sha256',db.secret).update(payload).digest('base64url');return `${payload}.${mac}`;}
-function readUser(req){const token=((req.headers.cookie||'').match(/(?:^|;\s*)casa_session=([^;]+)/)||[])[1];if(!token)return null;
+// 3.24.3 · Sessões terminadas: guarda-se só uma impressão da sessão (não a sessão) até ela expirar.
+const sessionToken=req=>((req.headers.cookie||'').match(/(?:^|;\s*)casa_session=([^;]+)/)||[])[1]||'';
+const tokenId=t=>crypto.createHash('sha256').update(String(t)).digest('base64url').slice(0,24);
+function revokeSession(token,exp){const r=db.revokedSessions||(db.revokedSessions={});const now=Date.now();for(const [k,e] of Object.entries(r))if(e<now)delete r[k];r[tokenId(token)]=exp;}
+function sessionClaim(token){try{return JSON.parse(Buffer.from(String(token).split('.')[0],'base64url').toString());}catch{return null;}}
+function readUser(req){const token=sessionToken(req);if(!token)return null;if(db.revokedSessions?.[tokenId(token)])return null;
 try{const [payload,mac]=token.split('.');const sig=crypto.createHmac('sha256',db.secret).update(payload).digest('base64url');if(!mac||sig.length!==mac.length||!crypto.timingSafeEqual(Buffer.from(mac),Buffer.from(sig)))return null;const claim=JSON.parse(Buffer.from(payload,'base64url').toString());if(claim.exp<Date.now())return null;const u=db.people.find(x=>x.id===claim.id&&(x.authVersion||1)===claim.v);return u&&isActive(u)&&scheduleAllows(u)?u:null;}catch{return null;}}
 function cookie(req,token,remember=true){const secure=NET.info(req).https?'; Secure':'';const age=!token?'; Max-Age=0':remember?`; Max-Age=${REMEMBER_MS/1000}`:'';return `casa_session=${token}; Path=/; HttpOnly; SameSite=Strict${age}${secure}`;}
 async function parseBody(req,limit=256_000){let size=0;let chunks=[];for await(const c of req){size+=c.length;if(size>limit)throw new Error('Pedido demasiado grande.');chunks.push(c);}try{return JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}');}catch{throw new Error('JSON inválido.');}}
@@ -317,6 +324,9 @@ const server=http.createServer(async (req,res)=>{
     if(req.headers['x-casa-request']!=='1'&&!p.startsWith('/api/integracao/'))return fail(res,403,'Pedido não autorizado.');
   }
   const bodyLimit=p==='/api/backups/upload'?30_000_000:/^\/api\/incidents\/[^/]+\/photos$/.test(p)?3_000_000:/^\/api\/equipment\/[^/]+\/docs$/.test(p)?12_000_000:/^\/api\/tasks\/[^/]+\/photos$/.test(p)?3_000_000:256_000;
+  // 3.24.3: os envios grandes (cópias, fotos, documentos) só são lidos depois de confirmar a sessão; sem sessão, a ligação fecha logo.
+  if(bodyLimit>256_000&&req.method!=='GET'){const u0=readUser(req);const deny=!u0?[401,'Sessão terminada. Volta a entrar.']:(p==='/api/backups/upload'&&roleOf(u0)!=='admin')?[403,'Sem permissão.']:Number(req.headers['content-length'])>bodyLimit?[413,'Pedido demasiado grande.']:null;
+   if(deny){res.setHeader('Connection','close');res.on('finish',()=>req.destroy());return fail(res,deny[0],deny[1]);}}
   let b={};if(req.method!=='GET')try{b=await parseBody(req,bodyLimit);}catch(e){return fail(res,400,e.message);}
   try{
     if(p==='/api/bootstrap'&&req.method==='GET')return send(res,200,{turnstile:TS.siteKeyFor(req,NET.info(req)),passkeys:!!pkOrigin(req),setup:db.people.length===0,publicUrl:publicUrl(),mail:MAILER.status().configured,user:(()=>{const u=readUser(req);return u?{id:u.id,name:u.name,role:u.role,mustChangePassword:!!u.mustChangePassword}:null;})()});
@@ -366,7 +376,7 @@ const server=http.createServer(async (req,res)=>{
       LIM.ip.success('login:'+ip);
       return send(res,200,{user:{id:u.id,name:u.name,role:u.role,mustChangePassword:!!u.mustChangePassword}},{'Set-Cookie':cookie(req,session(u,true),true)});
     }
-    if(p==='/api/logout'&&req.method==='POST')return send(res,200,{ok:true},{'Set-Cookie':cookie(req,'')});
+    if(p==='/api/logout'&&req.method==='POST'){const t=sessionToken(req);if(t&&readUser(req)){revokeSession(t,sessionClaim(t)?.exp||Date.now()+REMEMBER_MS);save();}return send(res,200,{ok:true},{'Set-Cookie':cookie(req,'')});}
     // Recuperar a palavra-passe: código de 6 dígitos enviado por email (se o envio estiver configurado nas opções do add-on)
     // e para a app Home Assistant do telemóvel (se estiver ligada); o administrador é avisado. A resposta é sempre a mesma e
     // os envios correm em segundo plano, para não revelar pelo tempo de resposta que emails existem.
@@ -394,9 +404,9 @@ const server=http.createServer(async (req,res)=>{
       {const pe=pwProblem(pw,u||{email});if(pe)return fail(res,400,pe);}
       const ok=rc&&rc.exp>Date.now()&&rc.tries<5&&crypto.timingSafeEqual(Buffer.from(rc.hash),Buffer.from(crypto.createHash('sha256').update(u.id+':'+cleanStr(b.code,6)).digest('hex')));
       if(!ok){if(rc)rc.tries++;const a=LIM.reset.fail('ip:'+ip),c=LIM.reset.fail('acct:'+email);if(a.blocked)return tooMany(res,a);if(c.blocked)return tooMany(res,c);return fail(res,400,'Código inválido ou expirado. Pede um novo código.');}
-      resetCodes.delete(u.id);u.passwordHash=passwordHash(pw);u.authVersion=(u.authVersion||1)+1;u.mustChangePassword=false;logAction(u,'password.reset',u.id);save();
+      resetCodes.delete(u.id);if(!isActive(u))return fail(res,403,'Esta conta foi desativada. Fala com o administrador da casa.');
+      u.passwordHash=passwordHash(pw);u.authVersion=(u.authVersion||1)+1;u.mustChangePassword=false;logAction(u,'password.reset',u.id);save();
       LIM.reset.success('acct:'+email);LIM.account.clear(email);
-      if(!isActive(u))return fail(res,403,'Esta conta foi desativada. Fala com o administrador da casa.');
       return send(res,200,{user:{id:u.id,name:u.name,role:roleOf(u)}},{'Set-Cookie':cookie(req,session(u))});
     }
     // Aceitar um convite (sem sessão): ver os dados do convite e criar a conta.
@@ -701,7 +711,7 @@ const server=http.createServer(async (req,res)=>{
       const item={id:id(),title,quantity:cleanQty(b.quantity),unit:cleanUnit(b.unit),category:cleanStr(b.category,70)||knownCategory(title)||'Geral',notes:cleanStr(b.notes,500),purchased:false,createdBy:user.id,createdAt:new Date().toISOString()};
       db.shopping.push(item);trackShopping(item);logAction(user,'shopping.create',item.id);save();return send(res,201,{item});
     }
-    if(p==='/api/shopping/clear-purchased'&&req.method==='POST'){const n=db.shopping.filter(x=>x.purchased).length;db.shopping=db.shopping.filter(x=>!x.purchased);logAction(user,'shopping.clear',String(n));save();return send(res,200,{removed:n});}
+    if(p==='/api/shopping/clear-purchased'&&req.method==='POST'){if(roleOf(user)==='collaborator')return fail(res,403,'Só o administrador, os gestores e os moradores podem limpar os comprados.');const n=db.shopping.filter(x=>x.purchased).length;db.shopping=db.shopping.filter(x=>!x.purchased);logAction(user,'shopping.clear',String(n));save();return send(res,200,{removed:n});}
     // Esquecer uma sugestão das compras habituais.
     if(p==='/api/shopping/frequent'&&req.method==='DELETE'){const key=String(b.title||'').toLocaleLowerCase('pt-PT').trim();if(!db.shoppingFreq[key])return fail(res,404,'Sugestão não encontrada.');delete db.shoppingFreq[key];logAction(user,'shopping.forget',key.slice(0,60));save();return send(res,200,{shoppingFrequent:frequentShopping()});}
     const shoppingMatch=p.match(/^\/api\/shopping\/([^/]+)$/);
@@ -805,9 +815,21 @@ const server=http.createServer(async (req,res)=>{
       const person={id:id(),name,username,email,passwordHash:passwordHash(pw),role:['manager','resident','collaborator'].includes(b.role)?b.role:'resident',authVersion:1,avatar:'●',active:true,mustChangePassword:true};db.people.push(person);INVITES.cancelForEmail(email);logAction(user,'person.create',person.id);save();return send(res,201,{people:peopleFor(user)});
     }
     if(p==='/api/me'&&req.method==='PATCH'){
-      const target=db.people.find(x=>x.id===user.id);const draft={...target};applyProfile(draft,b);Object.assign(target,draft);
+      const target=db.people.find(x=>x.id===user.id);const oldEmail=target.email||'';
+      // 3.24.3: mudar o email de entrada pede a palavra-passe atual (o email serve para recuperar a conta).
+      const emailChange='email'in b&&String(b.email||'').trim().toLowerCase()!==oldEmail.toLowerCase();
+      if(emailChange){let ne;try{ne=cleanEmail(b.email);}catch(e){return fail(res,400,e.message);}if(!ne&&oldEmail)return fail(res,400,'O email é usado para entrar: não pode ficar em branco.');const k='reauth:'+user.id;const st=LIM.account.status(k);if(st.blocked)return tooMany(res,st);
+        if(!verifyPw(String(b.currentPassword||'').slice(0,200),target.passwordHash)){const c=LIM.account.fail(k);if(c.blocked)return tooMany(res,c);return fail(res,403,b.currentPassword?'A palavra-passe atual não está correta.':'Para mudar o email, confirma com a palavra-passe atual.');}
+        LIM.account.clear(k);}
+      const draft={...target};applyProfile(draft,b);Object.assign(target,draft);
+      if(emailChange&&target.email!==oldEmail){logAction(user,'person.email',user.id);
+        for(const a of db.people.filter(x=>roleOf(x)==='admin'&&isActive(x)&&x.id!==user.id))notif.add(a.id,'security',`${user.name.split(' ')[0]} mudou o email de entrada`,`Passou a ser ${target.email}. Se não foi a própria pessoa, repõe-no em Pessoas.`,{page:'people'});
+        if(oldEmail&&MAILER.status().configured)MAILER.send({to:oldEmail,...MAIL.emailChangedEmail({name:target.name,newEmail:target.email,appUrl:publicUrl()})}).catch(e=>console.error('Aviso de email alterado:',e.message));}
       logAction(user,'person.profile',user.id);save();return send(res,200,{user:{id:target.id,name:target.name,role:roleOf(target)},people:peopleFor(user)});
     }
+    // 3.24.3 · Terminar a sessão em todos os outros dispositivos (este continua com sessão nova).
+    if(p==='/api/me/sessions/revoke'&&req.method==='POST'){const target=db.people.find(x=>x.id===user.id);target.authVersion=(target.authVersion||1)+1;logAction(user,'sessions.revoke',user.id);save();
+      const claim=sessionClaim(sessionToken(req));return send(res,200,{ok:true},{'Set-Cookie':cookie(req,session(target,claim?.r!==0),claim?.r!==0)});}
     // Administrador: editar nome, utilizador e contactos de outra pessoa.
     const personEdit=p.match(/^\/api\/people\/([^/]+)$/);
     if(personEdit&&req.method==='PATCH'){

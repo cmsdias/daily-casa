@@ -132,4 +132,11 @@ function testEmail({ name, appUrl }) {
   const html = brandHtml({ title: 'Está tudo a funcionar.', lead: `Olá ${escH(first)}, este é um email de teste. A partir de agora, os códigos de recuperação e os convites chegam por aqui.` });
   return { subject: 'Email de teste', text, html };
 }
-module.exports = { createMailer, buildMessage, resetEmail, testEmail, validEmail, brandHtml, escH };
+// 3.24.3 · Aviso para o email antigo quando o email de entrada é alterado.
+function emailChangedEmail({ name, newEmail, appUrl }) {
+  const first = String(name || '').split(' ')[0] || 'Olá';
+  const text = `Olá ${first},\n\nO email com que entras na Daily Casa foi alterado para ${newEmail}.\n\nSe não foste tu, fala já com o administrador da casa: ele pode repor o teu email e a tua palavra-passe.${appUrl ? `\n\n${appUrl}` : ''}\n\nDaily Casa`;
+  const html = brandHtml({ title: 'O teu email mudou.', lead: `Olá ${escH(first)}, o email com que entras na Daily Casa passou a ser <b>${escH(newEmail)}</b>.`, foot: 'Se não foste tu, fala já com o administrador da casa: ele pode repor o teu email e a tua palavra-passe.' });
+  return { subject: 'O email da tua conta foi alterado', text, html };
+}
+module.exports = { createMailer, buildMessage, resetEmail, testEmail, emailChangedEmail, validEmail, brandHtml, escH };
