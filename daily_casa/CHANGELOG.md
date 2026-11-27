@@ -1,3 +1,12 @@
+# 3.24.3 — Correções da revisão de segurança
+
+- Os envios grandes (cópias de segurança, fotos e documentos) só são lidos depois de confirmada a sessão. Sem sessão, o pedido é recusado logo e a ligação fecha. O envio de cópias de segurança é recusado antes da leitura a quem não é administrador.
+- Mudar o email de entrada no perfil passa a pedir a palavra-passe atual. O administrador recebe um aviso e o email antigo recebe uma mensagem (se o envio de email estiver configurado).
+- Terminar sessão invalida a sessão também no servidor: um cookie copiado deixa de servir. No perfil há um botão novo, «Terminar sessão nos outros dispositivos».
+- «Limpar comprados» fica disponível para o administrador, os gestores e os moradores. Os colaboradores deixam de ver o botão.
+- Recuperar a palavra-passe de uma conta desativada já não a altera antes de recusar o pedido.
+- Turnstile: o servidor confirma que o desafio foi resolvido no domínio da app.
+
 # 3.24.2 — A app deixa de poder ser indexada
 
 - Todas as respostas levam o cabeçalho `X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex`. Há um `robots.txt` que pede para não visitar nada e a página tem a meta `robots`. Os motores de pesquisa e os analisadores que respeitam estas indicações deixam de listar ou guardar o ecrã de entrada.
